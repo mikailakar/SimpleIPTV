@@ -11,19 +11,24 @@ SimpleIPTV is a modern, lightweight, and feature-rich IPTV player for Android, b
 * **Adaptive Layout:** Fully supports both portrait and landscape orientations for seamless navigation and viewing.
 * **Multi-Format Support:** Easily load playlists via M3U URLs or Xtream Codes API.
 * **Smart Parsing & Caching:** Channels and categories are parsed locally and cached using binary serialization for lightning-fast loading on subsequent app launches.
-* **Advanced Video Player:** Powered by Google's Media3 (ExoPlayer), featuring:
+* **Live, Movies & Series Tabs:** Browse Live TV, VOD Movies, and Series catalogs with search, sorting (Default, A-Z, Z-A, Recent, Rating), **Favorites**, **Downloaded**, and **Continue Watching** categories.
+* **Movie & Series Detail Screens:** Dedicated full-screen detail views with backdrops, posters, metadata (year, duration, rating, season count), overview, genre, director, YouTube trailers, and season/episode lists with watch progress bars.
+* **Clickable Cast & Actor Pages:** View actor profile photos and bios (via Wikipedia) and tap any cast member to browse the movies and series they appear in within your playlist.
+* **Live TV Recording:** Record live channels (MPEG-TS & HLS) directly to your device, with an active recording timer, navigation confirmation prompts, and a **Recordings** category.
+* **Offline Downloads & Queue Manager:** Download movies, individual episodes, or full seasons sequentially (one at a time) with HTTP Range pause/resume, cancel controls, and a global or per-playlist **Library**.
+* **Advanced Video Player:** Powered by Google's Media3 (ExoPlayer) for Live TV, VOD, and offline playback, featuring:
   * Native Picture-in-Picture (PiP) mode with play/pause remote actions.
   * On-screen vertical sliders for Brightness and Volume control.
+  * Seek bar, -10s/+10s skip, episode queue navigation, and automatic watch-position resume.
   * Real-time video statistics (Resolution, FPS).
   * Audio track and Subtitle selection.
-  * Aspect ratio toggling (Fit, Fill, Stretch).
-* **Live EPG (Electronic Program Guide):** View current and upcoming programs for Xtream-based playlists with a sleek UI.
-* **Deep Customization:**
-  * Reorder categories and favorite channels to your exact preference.
-  * Hide unwanted categories from your dashboard.
-  * Multiple sorting options (Default, A-Z, Z-A, Custom).
-  * Toggle between "Dark" and "Pure Black" themes.
-* **Favorites System:** Save channels to a dedicated favorites list with custom ordering.
+  * Aspect ratio toggling (Fit, Fill, Stretch) and pinch-to-zoom.
+* **Live EPG & Playlist Info:** View current and upcoming EPG programs, Xtream account status/expiration/connections, universal clock, and battery percentage in the header.
+* **Deep Customization & Backup:**
+  * Reorder categories and favorite channels, or hide unwanted categories per playlist.
+  * Export and import playlists along with per-playlist settings, custom orders, and favorites as JSON.
+  * Global **Hide Adult Content** filter (enabled by default).
+  * Toggle between **Dark** and **Pure Black** themes across all screens.
 
 ## 📸 Screenshots
 
