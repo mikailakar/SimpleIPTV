@@ -12,6 +12,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -265,7 +267,7 @@ object MediaTransferManager {
         val job = scope.launch {
             val tickerJob = launch {
                 while (isActive && !stopFlag.get()) {
-                    delay(1000)
+                    delay(1.seconds)
                     val elapsed = (System.currentTimeMillis() - startMs) / 1000L
                     updateTransfer(sourceKey) { it.copy(elapsedSec = elapsed) }
                 }
@@ -454,7 +456,7 @@ object MediaTransferManager {
                 }
 
                 if (manifest.contains("#EXT-X-ENDLIST")) break
-                delay(if (downloadedAny) 1500L else 2000L)
+                delay(if (downloadedAny) 1500.milliseconds else 2.seconds)
             }
             fos.flush()
         }

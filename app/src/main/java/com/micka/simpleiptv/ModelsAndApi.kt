@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1091,7 +1092,7 @@ fun rememberUniversalClock(): String {
     LaunchedEffect(Unit) {
         while (true) {
             timeText = formatUniversalDateTime(System.currentTimeMillis())
-            delay(5000)
+            delay(5.seconds)
         }
     }
     return timeText

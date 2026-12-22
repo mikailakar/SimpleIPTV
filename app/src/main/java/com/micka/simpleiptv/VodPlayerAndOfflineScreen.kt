@@ -79,6 +79,7 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.TrackSelectionDialogBuilder
 import coil.compose.SubcomposeAsyncImage
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
@@ -252,13 +253,13 @@ fun VodPlayerScreen(
             if (dur > 0L && (tick == 2 || tick % 4 == 0)) {
                 persistPlaybackProgress()
             }
-            delay(500)
+            delay(500.milliseconds)
         }
     }
 
     LaunchedEffect(showControls, isPlaying, isNativeDialogOpen, isVolumeActive, isBrightnessActive, isSeeking) {
         if (showControls && isPlaying && !isNativeDialogOpen && !isVolumeActive && !isBrightnessActive && !isSeeking) {
-            delay(3500)
+            delay(3500.milliseconds)
             showControls = false
         }
     }

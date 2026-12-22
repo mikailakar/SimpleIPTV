@@ -34,7 +34,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -56,12 +55,12 @@ import androidx.activity.compose.BackHandler
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import java.text.SimpleDateFormat
 import java.util.*
 import androidx.compose.ui.text.style.TextOverflow
 import android.util.Log
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import java.io.Serializable
 import androidx.compose.material.icons.filled.Star
@@ -80,17 +79,19 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import coil.compose.SubcomposeAsyncImage
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.seconds
 import java.io.ObjectInputStream
 import java.io.ObjectOutputStream
 import android.app.PictureInPictureParams
 import android.util.Rational
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.net.toUri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BrightnessMedium
@@ -123,7 +124,6 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.FiberManualRecord
-import androidx.compose.material.icons.filled.Stop
 import android.net.Uri
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.Image
@@ -166,7 +166,7 @@ fun clearPlaylistCache(context: Context, playlistId: String) {
             "${playlistId}_series.dat",
             "${playlistId}_info.json"
         ).forEach { name ->
-            val f = java.io.File(context.filesDir, name)
+            val f = File(context.filesDir, name)
             if (f.exists()) f.delete()
         }
         context.getSharedPreferences("IPTV_PREFS", Context.MODE_PRIVATE).edit {
@@ -179,6 +179,7 @@ fun clearPlaylistCache(context: Context, playlistId: String) {
     }
 }
 
+@Suppress("SpellCheckingInspection")
 fun isUncategorized(category: String): Boolean {
     val trimmed = category.trim().lowercase()
     return trimmed.isEmpty() ||
@@ -954,7 +955,12 @@ fun AppNavigation() {
                                 }
                             },
                             movieSearchQuery = moviesSearchQuery,
-                            onMovieSearchQueryChange = { moviesSearchQuery = it },
+                            onMovieSearchQueryChange = { q ->
+                                if (q != moviesSearchQuery) {
+                                    moviesSearchQuery = q
+                                    moviesGridState = LazyGridState()
+                                }
+                            },
                             sortMode = moviesSortMode,
                             onSortModeChange = { moviesSortMode = it }
                         )
@@ -1005,7 +1011,12 @@ fun AppNavigation() {
                                 }
                             },
                             seriesSearchQuery = seriesSearchQuery,
-                            onSeriesSearchQueryChange = { seriesSearchQuery = it },
+                            onSeriesSearchQueryChange = { q ->
+                                if (q != seriesSearchQuery) {
+                                    seriesSearchQuery = q
+                                    seriesGridState = LazyGridState()
+                                }
+                            },
                             sortMode = seriesSortMode,
                             onSortModeChange = { seriesSortMode = it }
                         )
@@ -1450,11 +1461,7 @@ fun LoadingScreen(
                 val lastParseTime = prefs.getLong("LAST_PARSE_${playlist.id}", 0L)
                 val updateInterval = getUpdateInterval(context, playlist.id)
 
-                val isCacheValid = if (updateInterval == 0L) {
-                    false
-                } else {
-                    (System.currentTimeMillis() - lastParseTime) < updateInterval
-                }
+                val isCacheValid = updateInterval != 0L && (System.currentTimeMillis() - lastParseTime) < updateInterval
 
                 var finalChannels: List<Channel> = emptyList()
 
@@ -1561,7 +1568,22 @@ fun LoadingScreen(
 
 // --- CHANNEL LIST SCREEN ---
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun OverlayAnimatedVisibility(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier
+    ) {
+        content()
+    }
+}
+
 @Composable
 fun ChannelListScreen(
     playlistId: String,
@@ -1649,7 +1671,7 @@ fun ChannelListScreen(
 
     LaunchedEffect(showMiniControls, isPlaying) {
         if (showMiniControls && isPlaying) {
-            delay(3000)
+            delay(3.seconds)
             showMiniControls = false
         }
     }
@@ -1729,7 +1751,7 @@ fun ChannelListScreen(
                     videoWidth = 0; videoHeight = 0; videoFps = 0f
                 }
             } catch (e: Exception) { e.printStackTrace() }
-            delay(1000)
+            delay(1.seconds)
         }
     }
 
@@ -1944,7 +1966,7 @@ fun ChannelListScreen(
                                                     color = Color.White,
                                                     fontSize = 9.sp,
                                                     lineHeight = 11.sp,
-                                                    style = TextStyle(platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false)),
+                                                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
@@ -1953,7 +1975,7 @@ fun ChannelListScreen(
                                                     color = Color.Gray,
                                                     fontSize = 7.5.sp,
                                                     lineHeight = 9.sp,
-                                                    style = TextStyle(platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false))
+                                                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false))
                                                 )
                                             }
                                             IconButton(
@@ -2020,7 +2042,7 @@ fun ChannelListScreen(
                                                 }
                                             }
                                         },
-                                        onVerticalDrag = { change, dragAmount ->
+                                        onVerticalDrag = { _, dragAmount ->
                                             scope.launch {
                                                 swipeProgress.snapTo((swipeProgress.value + dragAmount).coerceIn(-200f, 0f))
                                             }
@@ -2037,11 +2059,8 @@ fun ChannelListScreen(
                                 modifier = Modifier.fillMaxSize()
                             )
 
-                            @Suppress("RemoveRedundantQualifierName")
-                            androidx.compose.animation.AnimatedVisibility(
+                            OverlayAnimatedVisibility(
                                 visible = showMiniControls,
-                                enter = fadeIn(),
-                                exit = fadeOut(),
                                 modifier = Modifier.fillMaxSize()
                             ) {
                                 Box(
@@ -2179,7 +2198,7 @@ fun ChannelListScreen(
                                             }
                                         }
                                     },
-                                    onVerticalDrag = { change, dragAmount ->
+                                    onVerticalDrag = { _, dragAmount ->
                                         scope.launch {
                                             swipeProgress.snapTo((swipeProgress.value + dragAmount).coerceIn(-200f, 0f))
                                         }
@@ -2196,11 +2215,8 @@ fun ChannelListScreen(
                             modifier = Modifier.fillMaxSize()
                         )
 
-                        @Suppress("RemoveRedundantQualifierName")
-                        androidx.compose.animation.AnimatedVisibility(
+                        OverlayAnimatedVisibility(
                             visible = showMiniControls,
-                            enter = fadeIn(),
-                            exit = fadeOut(),
                             modifier = Modifier.fillMaxSize()
                         ) {
                             Box(
@@ -2430,7 +2446,7 @@ fun ChannelListScreen(
                                                     color = Color.White,
                                                     fontSize = 14.sp,
                                                     lineHeight = 16.sp,
-                                                    style = TextStyle(platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false)),
+                                                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
@@ -2439,7 +2455,7 @@ fun ChannelListScreen(
                                                     color = Color.Gray,
                                                     fontSize = 10.sp,
                                                     lineHeight = 12.sp,
-                                                    style = TextStyle(platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false))
+                                                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false))
                                                 )
                                             }
                                             IconButton(onClick = { MediaTransferManager.deleteOfflineItem(context, rec.id) }, modifier = Modifier.size(28.dp)) {
@@ -2904,11 +2920,10 @@ fun SettingsScreen(
         Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.1f)))
     }
 
-        @Suppress("RemoveRedundantQualifierName")
-        androidx.compose.animation.AnimatedVisibility(
+        AnimatedVisibility(
             visible = showStickyHeader,
-            enter = androidx.compose.animation.slideInVertically { -it } + fadeIn(),
-            exit = androidx.compose.animation.slideOutVertically { -it } + fadeOut(),
+            enter = slideInVertically { -it } + fadeIn(),
+            exit = slideOutVertically { -it } + fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             Row(
@@ -3088,7 +3103,7 @@ fun VideoPlayerScreen(
 
     LaunchedEffect(showControls, isPlaying, isAnyDialogOpen, isVolumeActive, isBrightnessActive) {
         if (showControls && isPlaying && !isAnyDialogOpen && !isVolumeActive && !isBrightnessActive) {
-            delay(3000)
+            delay(3.seconds)
             showControls = false
         }
     }
@@ -3116,7 +3131,7 @@ fun VideoPlayerScreen(
             } else {
                 videoWidth = 0; videoHeight = 0; videoResolution = ""
             }
-            delay(1000)
+            delay(1.seconds)
         }
     }
 
@@ -3748,7 +3763,6 @@ fun TabButton(text: String, isActive: Boolean, modifier: Modifier = Modifier, on
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DarkTextField(
     value: String,
