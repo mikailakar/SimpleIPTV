@@ -11,6 +11,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.core.content.edit
@@ -120,6 +121,10 @@ import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.DownloadForOffline
+import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.Stop
+import android.net.Uri
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -155,10 +160,19 @@ data class Channel(
 
 fun clearPlaylistCache(context: Context, playlistId: String) {
     try {
-        val cacheFile = java.io.File(context.filesDir, "${playlistId}_parsed.dat")
-        if (cacheFile.exists()) cacheFile.delete()
+        listOf(
+            "${playlistId}_parsed.dat",
+            "${playlistId}_vod.dat",
+            "${playlistId}_series.dat",
+            "${playlistId}_info.json"
+        ).forEach { name ->
+            val f = java.io.File(context.filesDir, name)
+            if (f.exists()) f.delete()
+        }
         context.getSharedPreferences("IPTV_PREFS", Context.MODE_PRIVATE).edit {
             remove("LAST_PARSE_$playlistId")
+            remove("LAST_VOD_PARSE_$playlistId")
+            remove("LAST_SERIES_PARSE_$playlistId")
         }
     } catch (e: Exception) {
         e.printStackTrace()
@@ -541,6 +555,8 @@ class MainActivity : ComponentActivity() {
         // Keep screen awake while app is running
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        MediaTransferManager.init(applicationContext)
+
         ContextCompat.registerReceiver(
             this,
             pipReceiver,
@@ -565,6 +581,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (isFinishing) {
+            MediaTransferManager.stopAllRecordings()
+        }
         try { unregisterReceiver(pipReceiver) } catch (e: Exception) { e.printStackTrace() }
     }
 
@@ -613,6 +632,16 @@ class MainActivity : ComponentActivity() {
 
 // --- NAVIGATION MANAGER ---
 
+private sealed interface DetailRoute {
+    data class Movie(val item: VodItem) : DetailRoute
+    data class Series(val item: SeriesItem) : DetailRoute
+    data class Actor(
+        val name: String,
+        val sourceMovie: VodItem? = null,
+        val sourceSeries: SeriesItem? = null
+    ) : DetailRoute
+}
+
 @Composable
 fun AppNavigation() {
     val context = LocalContext.current
@@ -643,16 +672,179 @@ fun AppNavigation() {
     var selectedChannel by remember { mutableStateOf<Channel?>(null) }
     var currentPlaybackQueue by remember { mutableStateOf<List<Channel>>(emptyList()) }
 
+    var activePlaylistTab by remember { mutableStateOf("LIVE") }
+    var activeAccountInfo by remember { mutableStateOf<PlaylistAccountInfo?>(null) }
+    var isAccountInfoLoading by remember { mutableStateOf(false) }
+
+    var activeMovies by remember { mutableStateOf<List<VodItem>>(emptyList()) }
+    var moviesLoading by remember { mutableStateOf(false) }
+    var moviesError by remember { mutableStateOf<String?>(null) }
+    var moviesLoadedPlaylistId by remember { mutableStateOf<String?>(null) }
+
+    var activeSeries by remember { mutableStateOf<List<SeriesItem>>(emptyList()) }
+    var seriesLoading by remember { mutableStateOf(false) }
+    var seriesError by remember { mutableStateOf<String?>(null) }
+    var seriesLoadedPlaylistId by remember { mutableStateOf<String?>(null) }
+
+    var vodPlaybackRequest by remember { mutableStateOf<VodPlaybackRequest?>(null) }
+    var detailStack by remember { mutableStateOf<List<DetailRoute>>(emptyList()) }
+    var moviesRetryTrigger by remember { mutableIntStateOf(0) }
+    var seriesRetryTrigger by remember { mutableIntStateOf(0) }
+
+    var moviesGridState by remember { mutableStateOf(LazyGridState()) }
+    var moviesSelectedCategory by remember { mutableStateOf("ALL") }
+    var moviesSearchQuery by remember { mutableStateOf("") }
+    var moviesSortMode by remember { mutableStateOf("DEFAULT") }
+
+    var seriesGridState by remember { mutableStateOf(LazyGridState()) }
+    var seriesSelectedCategory by remember { mutableStateOf("ALL") }
+    var seriesSearchQuery by remember { mutableStateOf("") }
+    var seriesSortMode by remember { mutableStateOf("DEFAULT") }
+
+    fun pushDetail(route: DetailRoute) {
+        detailStack = detailStack + route
+        currentScreen = when (route) {
+            is DetailRoute.Movie -> "MOVIE_DETAIL"
+            is DetailRoute.Series -> "SERIES_DETAIL"
+            is DetailRoute.Actor -> "ACTOR_DETAIL"
+        }
+    }
+
+    fun popDetail() {
+        val updated = if (detailStack.isNotEmpty()) detailStack.dropLast(1) else emptyList()
+        detailStack = updated
+        val top = updated.lastOrNull()
+        currentScreen = when (top) {
+            is DetailRoute.Movie -> "MOVIE_DETAIL"
+            is DetailRoute.Series -> "SERIES_DETAIL"
+            is DetailRoute.Actor -> "ACTOR_DETAIL"
+            null -> "CHANNELS"
+        }
+    }
+
+    // Fetch playlist account info whenever active playlist changes
+    LaunchedEffect(activePlaylist?.id) {
+        val pl = activePlaylist
+        if (pl == null) {
+            activeAccountInfo = null
+            isAccountInfoLoading = false
+        } else {
+            if (moviesLoadedPlaylistId != pl.id) {
+                activeMovies = emptyList()
+                moviesError = null
+                moviesLoadedPlaylistId = null
+                moviesGridState = LazyGridState()
+                moviesSelectedCategory = "ALL"
+                moviesSearchQuery = ""
+                moviesSortMode = "DEFAULT"
+            }
+            if (seriesLoadedPlaylistId != pl.id) {
+                activeSeries = emptyList()
+                seriesError = null
+                seriesLoadedPlaylistId = null
+                seriesGridState = LazyGridState()
+                seriesSelectedCategory = "ALL"
+                seriesSearchQuery = ""
+                seriesSortMode = "DEFAULT"
+            }
+            isAccountInfoLoading = true
+            activeAccountInfo = fetchPlaylistAccountInfo(context, pl)
+            isAccountInfoLoading = false
+        }
+    }
+
+    // Lazily fetch Movies when Movies tab is opened
+    LaunchedEffect(activePlaylist?.id, activePlaylistTab, moviesRetryTrigger) {
+        val pl = activePlaylist ?: return@LaunchedEffect
+        if (activePlaylistTab == "MOVIES" && moviesLoadedPlaylistId != pl.id && !moviesLoading) {
+            moviesLoading = true
+            moviesError = null
+            try {
+                val result = loadOrFetchVodMovies(context, pl, activeChannels, forceRefresh = moviesRetryTrigger > 0)
+                activeMovies = result
+                moviesLoadedPlaylistId = pl.id
+            } catch (e: Exception) {
+                Log.e("IPTV_ERROR", "Failed loading movies", e)
+                moviesError = "Failed to load movies: ${e.message ?: "Network error"}"
+            } finally {
+                moviesLoading = false
+            }
+        }
+    }
+
+    // Lazily fetch Series when Series tab or Actor detail screen is opened
+    LaunchedEffect(activePlaylist?.id, activePlaylistTab, currentScreen, seriesRetryTrigger) {
+        val pl = activePlaylist ?: return@LaunchedEffect
+        val needsSeries = activePlaylistTab == "SERIES" || currentScreen == "ACTOR_DETAIL"
+        if (needsSeries && seriesLoadedPlaylistId != pl.id && !seriesLoading) {
+            seriesLoading = true
+            seriesError = null
+            try {
+                val result = loadOrFetchSeries(context, pl, forceRefresh = seriesRetryTrigger > 0)
+                activeSeries = result
+                seriesLoadedPlaylistId = pl.id
+            } catch (e: Exception) {
+                Log.e("IPTV_ERROR", "Failed loading series", e)
+                seriesError = "Failed to load series: ${e.message ?: "Network error"}"
+            } finally {
+                seriesLoading = false
+            }
+        }
+    }
+
+    fun exitToDashboard() {
+        sharedPlayer.stop()
+        setLastOpenedPlaylistId(context, null)
+        activePlaylistTab = "LIVE"
+        activeChannels = emptyList()
+        activeMovies = emptyList()
+        activeSeries = emptyList()
+        activeAccountInfo = null
+        detailStack = emptyList()
+        moviesGridState = LazyGridState()
+        moviesSelectedCategory = "ALL"
+        moviesSearchQuery = ""
+        moviesSortMode = "DEFAULT"
+        seriesGridState = LazyGridState()
+        seriesSelectedCategory = "ALL"
+        seriesSearchQuery = ""
+        seriesSortMode = "DEFAULT"
+        moviesLoadedPlaylistId = null
+        seriesLoadedPlaylistId = null
+        moviesRetryTrigger = 0
+        seriesRetryTrigger = 0
+        activePlaylist = null
+        currentScreen = "DASHBOARD"
+    }
+
+    val navTransfers by MediaTransferManager.activeTransfers.collectAsState()
+    val activeNavRec = navTransfers.values.firstOrNull { it.isRecording }
+    var pendingNavAction by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
+    fun runOrConfirmWhileRecording(actionText: String, action: () -> Unit) {
+        if (activeNavRec != null) {
+            pendingNavAction = actionText to action
+        } else {
+            action()
+        }
+    }
+
+    fun switchPlaylistTab(tab: String) {
+        if (tab != activePlaylistTab) {
+            runOrConfirmWhileRecording("switch tab") {
+                if (activePlaylistTab == "LIVE") {
+                    sharedPlayer.stop()
+                }
+                activePlaylistTab = tab
+            }
+        }
+    }
+
     val hideAdultContent = getSetting(context, "HIDE_ADULT_CONTENT", "true").toBoolean()
-    val adultKeywords = remember { listOf("xxx", "adult", "18+", "porn", "x-rated", "nsfw", "for adults") }
-    
+
     val safeChannels = remember(activeChannels, hideAdultContent) {
         if (hideAdultContent) {
-            activeChannels.filter { channel ->
-                val catLower = channel.category.lowercase()
-                val nameLower = channel.name.lowercase()
-                !adultKeywords.any { catLower.contains(it) || nameLower.contains(it) }
-            }
+            activeChannels.filter { channel -> !isAdultContent(channel.category, channel.name) }
         } else {
             activeChannels
         }
@@ -663,11 +855,15 @@ fun AppNavigation() {
             DashboardScreen(
                 onPlaylistClicked = { playlist ->
                     activePlaylist = playlist
+                    activePlaylistTab = "LIVE"
                     setLastOpenedPlaylistId(context, playlist.id)
                     currentScreen = "LOADING"
                 },
                 onSettingsClick = {
                     currentScreen = "DASHBOARD_SETTINGS"
+                },
+                onOfflineLibraryClick = {
+                    currentScreen = "OFFLINE_LIBRARY"
                 }
             )
         }
@@ -676,44 +872,197 @@ fun AppNavigation() {
                 onBack = { currentScreen = "DASHBOARD" }
             )
         }
+        "OFFLINE_LIBRARY" -> {
+            OfflineLibraryScreen(
+                onBack = { currentScreen = "DASHBOARD" },
+                onPlayOffline = { req ->
+                    vodPlaybackRequest = req.copy(returnScreen = "OFFLINE_LIBRARY")
+                    currentScreen = "VOD_PLAYER"
+                }
+            )
+        }
+        "PLAYLIST_LIBRARY" -> {
+            OfflineLibraryScreen(
+                playlistIdFilter = activePlaylist?.id,
+                onBack = { currentScreen = "CHANNELS" },
+                onPlayOffline = { req ->
+                    vodPlaybackRequest = req.copy(returnScreen = "PLAYLIST_LIBRARY")
+                    currentScreen = "VOD_PLAYER"
+                }
+            )
+        }
         "LOADING" -> {
             LoadingScreen(
                 playlist = activePlaylist!!,
                 onLoaded = { channels ->
                     activeChannels = channels
+                    activePlaylistTab = "LIVE"
                     currentScreen = "CHANNELS"
                 },
                 onError = {
                     setLastOpenedPlaylistId(context, null)
                     currentScreen = "DASHBOARD"
-                }
+                },
+                onBackToPlaylists = ::exitToDashboard
             )
         }
         "CHANNELS" -> {
-            ChannelListScreen(
-                playlistId = activePlaylist?.id ?: "default",
-                channels = safeChannels,
-                sharedPlayer = sharedPlayer,
-                onChannelClick = { channel, queue ->
-                    selectedChannel = channel
-                    currentPlaybackQueue = queue
-                    currentScreen = "PLAYER"
-                },
-                onBack = {
-                    sharedPlayer.stop()
-                    sharedPlayer.release()
-                    (context as? android.app.Activity)?.finish()
-                },
-                onSettingsClick = {
-                    sharedPlayer.stop()
-                    currentScreen = "SETTINGS"
+            val pl = activePlaylist
+            when (activePlaylistTab) {
+                "MOVIES" -> {
+                    if (pl != null) {
+                        MoviesScreen(
+                            playlist = pl,
+                            movies = activeMovies,
+                            isLoading = moviesLoading,
+                            errorMessage = moviesError,
+                            hideAdultContent = hideAdultContent,
+                            onTabSelected = ::switchPlaylistTab,
+                            onBackToPlaylists = { runOrConfirmWhileRecording("return to playlists") { exitToDashboard() } },
+                            onSettingsClick = {
+                                runOrConfirmWhileRecording("open settings") {
+                                    sharedPlayer.stop()
+                                    currentScreen = "SETTINGS"
+                                }
+                            },
+                            onExitApp = {
+                                runOrConfirmWhileRecording("exit the app") {
+                                    sharedPlayer.stop()
+                                    sharedPlayer.release()
+                                    (context as? android.app.Activity)?.finish()
+                                }
+                            },
+                            onDownloadsClick = {
+                                runOrConfirmWhileRecording("open downloads") {
+                                    sharedPlayer.stop()
+                                    currentScreen = "PLAYLIST_LIBRARY"
+                                }
+                            },
+                            onMovieClick = { movie ->
+                                pushDetail(DetailRoute.Movie(movie))
+                            },
+                            onRetry = {
+                                moviesLoadedPlaylistId = null
+                                moviesRetryTrigger++
+                            },
+                            gridState = moviesGridState,
+                            selectedCategory = moviesSelectedCategory,
+                            onSelectedCategoryChange = { cat ->
+                                if (cat != moviesSelectedCategory) {
+                                    moviesSelectedCategory = cat
+                                    moviesGridState = LazyGridState()
+                                }
+                            },
+                            movieSearchQuery = moviesSearchQuery,
+                            onMovieSearchQueryChange = { moviesSearchQuery = it },
+                            sortMode = moviesSortMode,
+                            onSortModeChange = { moviesSortMode = it }
+                        )
+                    }
                 }
-            )
+                "SERIES" -> {
+                    if (pl != null) {
+                        SeriesScreen(
+                            playlist = pl,
+                            seriesList = activeSeries,
+                            isLoading = seriesLoading,
+                            errorMessage = seriesError,
+                            hideAdultContent = hideAdultContent,
+                            onTabSelected = ::switchPlaylistTab,
+                            onBackToPlaylists = { runOrConfirmWhileRecording("return to playlists") { exitToDashboard() } },
+                            onSettingsClick = {
+                                runOrConfirmWhileRecording("open settings") {
+                                    sharedPlayer.stop()
+                                    currentScreen = "SETTINGS"
+                                }
+                            },
+                            onExitApp = {
+                                runOrConfirmWhileRecording("exit the app") {
+                                    sharedPlayer.stop()
+                                    sharedPlayer.release()
+                                    (context as? android.app.Activity)?.finish()
+                                }
+                            },
+                            onDownloadsClick = {
+                                runOrConfirmWhileRecording("open downloads") {
+                                    sharedPlayer.stop()
+                                    currentScreen = "PLAYLIST_LIBRARY"
+                                }
+                            },
+                            onSeriesClick = { series ->
+                                pushDetail(DetailRoute.Series(series))
+                            },
+                            onRetry = {
+                                seriesLoadedPlaylistId = null
+                                seriesRetryTrigger++
+                            },
+                            gridState = seriesGridState,
+                            selectedCategory = seriesSelectedCategory,
+                            onSelectedCategoryChange = { cat ->
+                                if (cat != seriesSelectedCategory) {
+                                    seriesSelectedCategory = cat
+                                    seriesGridState = LazyGridState()
+                                }
+                            },
+                            seriesSearchQuery = seriesSearchQuery,
+                            onSeriesSearchQueryChange = { seriesSearchQuery = it },
+                            sortMode = seriesSortMode,
+                            onSortModeChange = { seriesSortMode = it }
+                        )
+                    }
+                }
+                else -> {
+                    ChannelListScreen(
+                        playlistId = pl?.id ?: "default",
+                        channels = safeChannels,
+                        sharedPlayer = sharedPlayer,
+                        onChannelClick = { channel, queue ->
+                            selectedChannel = channel
+                            currentPlaybackQueue = queue
+                            currentScreen = "PLAYER"
+                        },
+                        onBack = {
+                            runOrConfirmWhileRecording("exit the app") {
+                                sharedPlayer.stop()
+                                sharedPlayer.release()
+                                (context as? android.app.Activity)?.finish()
+                            }
+                        },
+                        onBackToPlaylists = { runOrConfirmWhileRecording("return to playlists") { exitToDashboard() } },
+                        onTabSelected = ::switchPlaylistTab,
+                        onSettingsClick = {
+                            runOrConfirmWhileRecording("open settings") {
+                                sharedPlayer.stop()
+                                currentScreen = "SETTINGS"
+                            }
+                        },
+                        onDownloadsClick = {
+                            runOrConfirmWhileRecording("open downloads") {
+                                sharedPlayer.stop()
+                                currentScreen = "PLAYLIST_LIBRARY"
+                            }
+                        },
+                        onPlayRecording = { req ->
+                            sharedPlayer.stop()
+                            vodPlaybackRequest = req.copy(returnScreen = "CHANNELS")
+                            currentScreen = "VOD_PLAYER"
+                        }
+                    )
+                }
+            }
         }
         "PLAYER" -> {
             val pId = activePlaylist?.id ?: ""
             val isFav = loadFavorites(context, pId).let { favs ->
                 favs.contains(selectedChannel?.id) || favs.contains(selectedChannel?.name)
+            }
+            val playerTransfers by MediaTransferManager.activeTransfers.collectAsState()
+            val activePlayerRec = playerTransfers.values.firstOrNull { it.isRecording }
+            var pendingPlayerSwitch by remember { mutableStateOf<Channel?>(null) }
+
+            fun switchPlayerChannel(target: Channel) {
+                selectedChannel = target
+                saveLastSelection(context, pId, getLastCategory(context, pId), target.id)
             }
 
             VideoPlayerScreen(
@@ -733,49 +1082,169 @@ fun AppNavigation() {
                     val currentIndex = currentPlaybackQueue.indexOf(selectedChannel)
                     if (currentIndex != -1 && currentIndex < currentPlaybackQueue.size - 1) {
                         val nextChannel = currentPlaybackQueue[currentIndex + 1]
-                        selectedChannel = nextChannel
-                        saveLastSelection(context, pId, getLastCategory(context, pId), nextChannel.id)
+                        if (activePlayerRec != null && nextChannel.name != activePlayerRec.sourceKey) {
+                            pendingPlayerSwitch = nextChannel
+                        } else {
+                            switchPlayerChannel(nextChannel)
+                        }
                     }
                 },
                 onPrevChannel = {
                     val currentIndex = currentPlaybackQueue.indexOf(selectedChannel)
                     if (currentIndex > 0) {
                         val prevChannel = currentPlaybackQueue[currentIndex - 1]
-                        selectedChannel = prevChannel
-                        saveLastSelection(context, pId, getLastCategory(context, pId), prevChannel.id)
+                        if (activePlayerRec != null && prevChannel.name != activePlayerRec.sourceKey) {
+                            pendingPlayerSwitch = prevChannel
+                        } else {
+                            switchPlayerChannel(prevChannel)
+                        }
                     }
                 },
                 onBackClick = { currentScreen = "CHANNELS" }
             )
+
+            pendingPlayerSwitch?.let { target ->
+                StopRecordingConfirmDialog(
+                    recordingTitle = activePlayerRec?.title ?: "current channel",
+                    onCancel = { pendingPlayerSwitch = null },
+                    onStopAndSwitch = {
+                        activePlayerRec?.let { MediaTransferManager.stopRecording(it.sourceKey) }
+                        switchPlayerChannel(target)
+                        pendingPlayerSwitch = null
+                    }
+                )
+            }
+        }
+        "MOVIE_DETAIL" -> {
+            val pl = activePlaylist
+            val movieRoute = detailStack.lastOrNull() as? DetailRoute.Movie
+            if (pl != null && movieRoute != null) {
+                MovieDetailScreen(
+                    playlist = pl,
+                    movie = movieRoute.item,
+                    onBack = ::popDetail,
+                    onPlayMovie = { req ->
+                        vodPlaybackRequest = req.copy(returnScreen = "MOVIE_DETAIL")
+                        currentScreen = "VOD_PLAYER"
+                    },
+                    onActorClick = { actorName ->
+                        pushDetail(DetailRoute.Actor(name = actorName, sourceMovie = movieRoute.item))
+                    }
+                )
+            } else {
+                popDetail()
+            }
+        }
+        "SERIES_DETAIL" -> {
+            val pl = activePlaylist
+            val seriesRoute = detailStack.lastOrNull() as? DetailRoute.Series
+            if (pl != null && seriesRoute != null) {
+                SeriesDetailScreen(
+                    playlist = pl,
+                    series = seriesRoute.item,
+                    onBack = ::popDetail,
+                    onPlayEpisode = { req ->
+                        vodPlaybackRequest = req.copy(returnScreen = "SERIES_DETAIL")
+                        currentScreen = "VOD_PLAYER"
+                    },
+                    onActorClick = { actorName ->
+                        pushDetail(DetailRoute.Actor(name = actorName, sourceSeries = seriesRoute.item))
+                    }
+                )
+            } else {
+                popDetail()
+            }
+        }
+        "ACTOR_DETAIL" -> {
+            val pl = activePlaylist
+            val actorRoute = detailStack.lastOrNull() as? DetailRoute.Actor
+            if (pl != null && actorRoute != null) {
+                val safeActorMovies = remember(activeMovies, hideAdultContent) {
+                    if (hideAdultContent) activeMovies.filter { !isAdultContent(it.category, it.name) } else activeMovies
+                }
+                val safeActorSeries = remember(activeSeries, hideAdultContent) {
+                    if (hideAdultContent) activeSeries.filter { !isAdultContent(it.category, it.name) } else activeSeries
+                }
+                ActorDetailScreen(
+                    actorName = actorRoute.name,
+                    playlist = pl,
+                    movies = safeActorMovies,
+                    seriesList = safeActorSeries,
+                    isSeriesLoading = seriesLoading,
+                    sourceMovie = actorRoute.sourceMovie,
+                    sourceSeries = actorRoute.sourceSeries,
+                    onBack = ::popDetail,
+                    onMovieClick = { movie -> pushDetail(DetailRoute.Movie(movie)) },
+                    onSeriesClick = { series -> pushDetail(DetailRoute.Series(series)) }
+                )
+            } else {
+                popDetail()
+            }
+        }
+        "VOD_PLAYER" -> {
+            val req = vodPlaybackRequest
+            if (req != null) {
+                VodPlayerScreen(
+                    request = req,
+                    sharedPlayer = sharedPlayer,
+                    onBack = {
+                        sharedPlayer.stop()
+                        currentScreen = req.returnScreen
+                    }
+                )
+            } else {
+                currentScreen = "CHANNELS"
+            }
         }
         "SETTINGS" -> {
             SettingsScreen(
                 playlistId = activePlaylist?.id ?: "default",
+                playlist = activePlaylist,
+                accountInfo = activeAccountInfo,
+                isAccountInfoLoading = isAccountInfoLoading,
+                moviesCount = if (moviesLoadedPlaylistId == activePlaylist?.id) activeMovies.size else null,
+                seriesCount = if (seriesLoadedPlaylistId == activePlaylist?.id) activeSeries.size else null,
                 channels = safeChannels,
                 onBack = { currentScreen = "CHANNELS" },
-                onChangePlaylist = {
-                    setLastOpenedPlaylistId(context, null)
-                    currentScreen = "DASHBOARD"
-                    sharedPlayer.stop()
-                }
+                onChangePlaylist = ::exitToDashboard
             )
         }
+    }
+
+    pendingNavAction?.let { (actionText, action) ->
+        StopRecordingConfirmDialog(
+            recordingTitle = activeNavRec?.title ?: "current channel",
+            actionText = actionText,
+            onCancel = { pendingNavAction = null },
+            onStopAndSwitch = {
+                activeNavRec?.let { MediaTransferManager.stopRecording(it.sourceKey) }
+                action()
+                pendingNavAction = null
+            }
+        )
     }
 }
 
 // --- DASHBOARD SCREEN ---
 
 @Composable
-fun DashboardScreen(onPlaylistClicked: (Playlist) -> Unit, onSettingsClick: () -> Unit) {
+fun DashboardScreen(
+    onPlaylistClicked: (Playlist) -> Unit,
+    onSettingsClick: () -> Unit,
+    onOfflineLibraryClick: () -> Unit = {}
+) {
     val context = LocalContext.current
     var playlists by remember { mutableStateOf(loadPlaylists(context)) }
     var showAddDialog by remember { mutableStateOf(false) }
     var editingPlaylist by remember { mutableStateOf<Playlist?>(null) }
     val uriHandler = LocalUriHandler.current
+    val activeTransfers by MediaTransferManager.activeTransfers.collectAsState()
+    val bgColorSetting = getSetting(context, "BG_COLOR", "DARK")
+    val rootBgColor = if (bgColorSetting == "BLACK") Color.Black else Color(0xFF070B14)
 
     LaunchedEffect(playlists) { savePlaylists(context, playlists) }
 
-    Box(modifier = Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(Color(0xFF1E112A), Color(0xFF0A1020))))) {
+    Box(modifier = Modifier.fillMaxSize().background(rootBgColor)) {
         Column(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 8.dp)) {
 
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -786,8 +1255,24 @@ fun DashboardScreen(onPlaylistClicked: (Playlist) -> Unit, onSettingsClick: () -
                     Spacer(modifier = Modifier.width(10.dp))
                     Text("Playlists", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
                 }
-                IconButton(onClick = onSettingsClick, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Color.White, modifier = Modifier.size(16.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(modifier = Modifier.size(28.dp)) {
+                        IconButton(onClick = onOfflineLibraryClick, modifier = Modifier.fillMaxSize()) {
+                            Icon(Icons.Default.DownloadForOffline, contentDescription = "Offline Library", tint = Color.White, modifier = Modifier.size(18.dp))
+                        }
+                        if (activeTransfers.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(2.dp)
+                                    .size(7.dp)
+                                    .background(Color(0xFF4ADE80), CircleShape)
+                            )
+                        }
+                    }
+                    IconButton(onClick = onSettingsClick, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Color.White, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(20.dp))
@@ -942,76 +1427,88 @@ fun PlaylistCircleItem(name: String, onClick: () -> Unit, onEdit: () -> Unit, on
 // --- LOADING SCREEN ---
 
 @Composable
-fun LoadingScreen(playlist: Playlist, onLoaded: (List<Channel>) -> Unit, onError: () -> Unit) {
-    val coroutineScope = rememberCoroutineScope()
+fun LoadingScreen(
+    playlist: Playlist,
+    onLoaded: (List<Channel>) -> Unit,
+    onError: () -> Unit,
+    onBackToPlaylists: () -> Unit = onError
+) {
     val context = LocalContext.current
+    val cancelled = remember(playlist.id) { java.util.concurrent.atomic.AtomicBoolean(false) }
 
-    LaunchedEffect(Unit) {
-        coroutineScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    val prefs = context.getSharedPreferences("IPTV_PREFS", Context.MODE_PRIVATE)
+    BackHandler {
+        cancelled.set(true)
+        onBackToPlaylists()
+    }
 
-                    val objectCacheFile = File(context.filesDir, "${playlist.id}_parsed.dat")
-                    val lastParseTime = prefs.getLong("LAST_PARSE_${playlist.id}", 0L)
-                    val updateInterval = getUpdateInterval(context, playlist.id)
+    LaunchedEffect(playlist.id) {
+        try {
+            withContext(Dispatchers.IO) {
+                val prefs = context.getSharedPreferences("IPTV_PREFS", Context.MODE_PRIVATE)
 
-                    val isCacheValid = if (updateInterval == 0L) {
-                        false
+                val objectCacheFile = File(context.filesDir, "${playlist.id}_parsed.dat")
+                val lastParseTime = prefs.getLong("LAST_PARSE_${playlist.id}", 0L)
+                val updateInterval = getUpdateInterval(context, playlist.id)
+
+                val isCacheValid = if (updateInterval == 0L) {
+                    false
+                } else {
+                    (System.currentTimeMillis() - lastParseTime) < updateInterval
+                }
+
+                var finalChannels: List<Channel> = emptyList()
+
+                if (isCacheValid && objectCacheFile.exists()) {
+                    try {
+                        ObjectInputStream(objectCacheFile.inputStream()).use {
+                            @Suppress("UNCHECKED_CAST")
+                            finalChannels = it.readObject() as List<Channel>
+                        }
+                    } catch (e: Exception) {
+                        objectCacheFile.delete()
+                        e.printStackTrace()
+                    }
+                }
+
+                if (finalChannels.isEmpty()) {
+                    val baseUrl = if (playlist.url.endsWith("/")) playlist.url.dropLast(1) else playlist.url
+
+                    finalChannels = if (playlist.type == "XTREAM") {
+                        val apiUrl = "$baseUrl/player_api.php?username=${playlist.username}&password=${playlist.password}"
+                        val catJson = URL("$apiUrl&action=get_live_categories").readText()
+                        val streamJson = URL("$apiUrl&action=get_live_streams").readText()
+                        parseXtreamJson(catJson, streamJson, baseUrl, playlist.username, playlist.password)
                     } else {
-                        (System.currentTimeMillis() - lastParseTime) < updateInterval
+                        val downloadedText = URL(playlist.url).readText()
+                        parseM3U(downloadedText)
                     }
 
-                    var finalChannels: List<Channel> = emptyList()
-
-                    if (isCacheValid && objectCacheFile.exists()) {
-                        try {
-                            ObjectInputStream(objectCacheFile.inputStream()).use {
-                                @Suppress("UNCHECKED_CAST")
-                                finalChannels = it.readObject() as List<Channel>
-                            }
-                        } catch (e: Exception) {
-                            objectCacheFile.delete()
-                            e.printStackTrace()
+                    if (finalChannels.isNotEmpty()) {
+                        ObjectOutputStream(objectCacheFile.outputStream()).use {
+                            it.writeObject(finalChannels)
+                        }
+                        prefs.edit {
+                            putLong(
+                                "LAST_PARSE_${playlist.id}",
+                                System.currentTimeMillis()
+                            )
                         }
                     }
+                }
 
-                    if (finalChannels.isEmpty()) {
-                        val baseUrl = if (playlist.url.endsWith("/")) playlist.url.dropLast(1) else playlist.url
+                if (finalChannels.isEmpty()) throw Exception("No channels found")
 
-                        finalChannels = if (playlist.type == "XTREAM") {
-                            val apiUrl = "$baseUrl/player_api.php?username=${playlist.username}&password=${playlist.password}"
-                            val catJson = URL("$apiUrl&action=get_live_categories").readText()
-                            val streamJson = URL("$apiUrl&action=get_live_streams").readText()
-                            parseXtreamJson(catJson, streamJson, baseUrl, playlist.username, playlist.password)
-                        } else {
-                            val downloadedText = URL(playlist.url).readText()
-                            parseM3U(downloadedText)
-                        }
-
-                        if (finalChannels.isNotEmpty()) {
-                            ObjectOutputStream(objectCacheFile.outputStream()).use {
-                                it.writeObject(finalChannels)
-                            }
-                            prefs.edit {
-                                putLong(
-                                    "LAST_PARSE_${playlist.id}",
-                                    System.currentTimeMillis()
-                                )
-                            }
-                        }
-                    }
-
-                    if (finalChannels.isEmpty()) throw Exception("No channels found")
-
-
-
-                    withContext(Dispatchers.Main) {
+                withContext(Dispatchers.Main) {
+                    if (!cancelled.get()) {
                         onLoaded(finalChannels)
                     }
                 }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) {
+                if (!cancelled.get()) {
                     Toast.makeText(context, "Failed to load playlist. Check internet connection.", Toast.LENGTH_LONG).show()
                     Log.e("IPTV_ERROR", "Loading Error", e)
                     onError()
@@ -1020,8 +1517,41 @@ fun LoadingScreen(playlist: Playlist, onLoaded: (List<Channel>) -> Unit, onError
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0F172A)), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    val bgColorSetting = getSetting(context, "BG_COLOR", "DARK")
+    val rootBgColor = if (bgColorSetting == "BLACK") Color.Black else Color(0xFF070B14)
+
+    Box(modifier = Modifier.fillMaxSize().background(rootBgColor)) {
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(12.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable {
+                    cancelled.set(true)
+                    onBackToPlaylists()
+                }
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "Back to Playlists",
+                tint = Color.White,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "Playlists",
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+
+        Column(
+            modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
             CircularProgressIndicator(color = Color(0xFFFACC15))
             Spacer(modifier = Modifier.height(16.dp))
             Text("Loading channels for '${playlist.name}'...", color = Color.White)
@@ -1039,10 +1569,21 @@ fun ChannelListScreen(
     sharedPlayer: ExoPlayer,
     onChannelClick: (Channel, List<Channel>) -> Unit,
     onBack: () -> Unit,
-    onSettingsClick: () -> Unit
+    onBackToPlaylists: () -> Unit = onBack,
+    onTabSelected: (String) -> Unit = {},
+    onSettingsClick: () -> Unit,
+    onDownloadsClick: () -> Unit = {},
+    onPlayRecording: (VodPlaybackRequest) -> Unit = {}
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
+
+    val activeTransfers by MediaTransferManager.activeTransfers.collectAsState()
+    val offlineLibrary by MediaTransferManager.offlineLibrary.collectAsState()
+    val activeRecording = activeTransfers.values.firstOrNull { it.isRecording }
+    val recordings = remember(offlineLibrary) {
+        offlineLibrary.filter { it.type == "RECORDING" }
+    }
 
     var favoriteIds by remember {
         val loaded = loadFavorites(context, playlistId)
@@ -1141,6 +1682,15 @@ fun ChannelListScreen(
 
     var channelSearchQuery by remember { mutableStateOf("") }
     var categorySearchQuery by remember { mutableStateOf("") }
+    var pendingChannelSwitch by remember { mutableStateOf<Channel?>(null) }
+
+    fun requestChannelChange(target: Channel) {
+        if (activeRecording != null && target.name != activeRecording.sourceKey) {
+            pendingChannelSwitch = target
+        } else {
+            previewChannel = target
+        }
+    }
 
     LaunchedEffect(selectedCategory, previewChannel) {
         saveLastSelection(context, playlistId, selectedCategory, previewChannel?.id)
@@ -1160,14 +1710,6 @@ fun ChannelListScreen(
                 sharedPlayer.playWhenReady = true
                 isPlaying = true
             }
-        }
-    }
-
-    var currentTime by remember { mutableStateOf(SimpleDateFormat("EEE, MMM dd  hh:mm a", Locale.US).format(Date())) }
-    LaunchedEffect(Unit) {
-        while(true) {
-            delay(1000)
-            currentTime = SimpleDateFormat("EEE, MMM dd  hh:mm a", Locale.US).format(Date())
         }
     }
 
@@ -1219,7 +1761,7 @@ fun ChannelListScreen(
                 categorized + uncategorized
             }
         }
-        listOf("ALL", "FAVORITES") + sortedCats
+        listOf("ALL", "FAVORITES", "RECORDINGS") + sortedCats
     }
 
     val filteredCategories = categories.filter { it.contains(categorySearchQuery, ignoreCase = true) }
@@ -1277,48 +1819,17 @@ fun ChannelListScreen(
 
         Column(modifier = Modifier.fillMaxSize().padding(vertical = 4.dp)) {
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp)
-                    .height(20.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onSettingsClick, modifier = Modifier.size(18.dp)) {
-                        Icon(
-                            Icons.Default.Settings,
-                            contentDescription = "Settings",
-                            tint = Color.White,
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Live", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.6f))
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(currentTime.uppercase(), fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color.White)
-
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    IconButton(
-                        onClick = {
-                            sharedPlayer.stop()
-                            sharedPlayer.release()
-                            (context as? android.app.Activity)?.finish()
-                        },
-                        modifier = Modifier.size(18.dp)
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ExitToApp,
-                            contentDescription = "Logout/Exit",
-                            tint = Color(0xFFE91E63),
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
-                }
-            }
+            PlaylistTopHeader(
+                activeTab = "LIVE",
+                onTabSelected = onTabSelected,
+                onBackToPlaylists = onBackToPlaylists,
+                onSettingsClick = onSettingsClick,
+                onExitApp = onBack,
+                activeRecording = activeRecording,
+                onStopRecordingClick = { activeRecording?.let { MediaTransferManager.stopRecording(it.sourceKey) } },
+                onDownloadsClick = onDownloadsClick,
+                hasActiveDownload = activeTransfers.values.any { !it.isRecording && it.playlistId == playlistId }
+            )
 
             Spacer(modifier = Modifier.height(4.dp))
 
@@ -1340,6 +1851,7 @@ fun ChannelListScreen(
                                 val count = when(cat) {
                                     "ALL" -> channels.size
                                     "FAVORITES" -> favoriteIds.size
+                                    "RECORDINGS" -> recordings.size
                                     else -> channels.count { it.category == cat }
                                 }.toString()
 
@@ -1353,6 +1865,9 @@ fun ChannelListScreen(
                                 ) {
                                     if (cat == "FAVORITES") {
                                         Icon(Icons.Default.Star, contentDescription = null, tint = Color(0xFFFACC15), modifier = Modifier.size(10.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                    } else if (cat == "RECORDINGS") {
+                                        Icon(Icons.Default.FiberManualRecord, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(10.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
                                     }
 
@@ -1380,30 +1895,99 @@ fun ChannelListScreen(
                     }
 
                     Column(modifier = Modifier.weight(0.25f).fillMaxHeight()) {
-                        DarkSearchField(channelSearchQuery, "Search Channels") { channelSearchQuery = it }
+                        DarkSearchField(channelSearchQuery, if (selectedCategory == "RECORDINGS") "Search Recordings" else "Search Channels") { channelSearchQuery = it }
                         Spacer(modifier = Modifier.height(4.dp))
                         LazyColumn(state = channelListState) {
-                            items(filteredChannels) { channel ->
-                                val isPreviewed = previewChannel?.id == channel.id
-                                val isFavorite = favoriteIds.contains(channel.id) || favoriteIds.contains(channel.name)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().clickable { previewChannel = channel }
-                                        .background(if (isPreviewed) Color.White.copy(alpha = 0.05f) else Color.Transparent)
-                                        .padding(vertical = 3.dp, horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(channel.number, color = Color.Gray, fontSize = 8.sp, modifier = Modifier.width(24.dp))
-
-                                    if (isFavorite && selectedCategory != "FAVORITES") {
-                                        Icon(Icons.Default.Star, contentDescription = null, tint = Color(0xFFFACC15), modifier = Modifier.size(12.dp))
-                                    } else if (!channel.logoUrl.isNullOrBlank()) {
-                                        SubcomposeAsyncImage(model = channel.logoUrl, contentDescription = channel.name, modifier = Modifier.size(12.dp).clip(RoundedCornerShape(2.dp)), error = { Icon(Icons.Default.Tv, contentDescription = null, tint = Color.White.copy(alpha = 0.8f)) })
-                                    } else {
-                                        Icon(Icons.Default.Tv, contentDescription = null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(12.dp))
+                            if (selectedCategory == "RECORDINGS") {
+                                val filteredRecs = recordings.filter { it.title.contains(channelSearchQuery, ignoreCase = true) }
+                                if (filteredRecs.isEmpty()) {
+                                    item {
+                                        Text("No recordings yet.", color = Color.Gray, fontSize = 9.sp, modifier = Modifier.padding(12.dp))
                                     }
+                                } else {
+                                    items(filteredRecs, key = { it.id }) { rec ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    onPlayRecording(
+                                                        VodPlaybackRequest(
+                                                            title = rec.title,
+                                                            subtitle = "Recording • ${formatUniversalDateTime(rec.createdAtMs)}",
+                                                            uri = Uri.fromFile(File(rec.filePath)).toString(),
+                                                            mediaKey = "offline_${rec.id}",
+                                                            posterUrl = rec.posterUrl,
+                                                            returnScreen = "CHANNELS"
+                                                        )
+                                                    )
+                                                }
+                                                .padding(vertical = 5.dp, horizontal = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (!rec.posterUrl.isNullOrBlank()) {
+                                                SubcomposeAsyncImage(
+                                                    model = rec.posterUrl,
+                                                    contentDescription = rec.title,
+                                                    modifier = Modifier.size(16.dp).clip(RoundedCornerShape(3.dp)),
+                                                    error = { Icon(Icons.Default.FiberManualRecord, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(10.dp)) }
+                                                )
+                                            } else {
+                                                Icon(Icons.Default.FiberManualRecord, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(10.dp))
+                                            }
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = rec.title,
+                                                    color = Color.White,
+                                                    fontSize = 9.sp,
+                                                    lineHeight = 11.sp,
+                                                    style = TextStyle(platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false)),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${formatUniversalDateTime(rec.createdAtMs)} • ${formatFileSize(rec.sizeBytes)}",
+                                                    color = Color.Gray,
+                                                    fontSize = 7.5.sp,
+                                                    lineHeight = 9.sp,
+                                                    style = TextStyle(platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false))
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { MediaTransferManager.deleteOfflineItem(context, rec.id) },
+                                                modifier = Modifier.size(20.dp)
+                                            ) {
+                                                Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFEF4444), modifier = Modifier.size(12.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                items(filteredChannels) { channel ->
+                                    val isPreviewed = previewChannel?.id == channel.id
+                                    val isFavorite = favoriteIds.contains(channel.id) || favoriteIds.contains(channel.name)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().clickable { requestChannelChange(channel) }
+                                            .background(if (isPreviewed) Color.White.copy(alpha = 0.05f) else Color.Transparent)
+                                            .padding(vertical = 3.dp, horizontal = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(channel.number, color = Color.Gray, fontSize = 8.sp, modifier = Modifier.width(24.dp))
 
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(channel.name, color = Color.White, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        if (isFavorite && selectedCategory != "FAVORITES") {
+                                            Icon(Icons.Default.Star, contentDescription = null, tint = Color(0xFFFACC15), modifier = Modifier.size(12.dp))
+                                        } else if (!channel.logoUrl.isNullOrBlank()) {
+                                            SubcomposeAsyncImage(model = channel.logoUrl, contentDescription = channel.name, modifier = Modifier.size(12.dp).clip(RoundedCornerShape(2.dp)), error = { Icon(Icons.Default.Tv, contentDescription = null, tint = Color.White.copy(alpha = 0.8f)) })
+                                        } else {
+                                            Icon(Icons.Default.Tv, contentDescription = null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(12.dp))
+                                        }
+
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(channel.name, color = Color.White, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    }
                                 }
                             }
                         }
@@ -1518,6 +2102,20 @@ fun ChannelListScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 val isCurrentFav = favoriteIds.contains(previewChannel?.id) || favoriteIds.contains(previewChannel?.name)
+                                val currentRecTransfer = previewChannel?.let { activeTransfers[it.name] }?.takeIf { it.isRecording }
+
+                                RecordButton(
+                                    recordingTransfer = currentRecTransfer,
+                                    onClick = {
+                                        previewChannel?.let { ch ->
+                                            if (currentRecTransfer != null) {
+                                                MediaTransferManager.stopRecording(ch.name)
+                                            } else {
+                                                MediaTransferManager.startRecording(context, playlistId, ch)
+                                            }
+                                        }
+                                    }
+                                )
 
                                 IconButton(
                                     onClick = { showEpgDialog = true },
@@ -1669,6 +2267,20 @@ fun ChannelListScreen(
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 val isCurrentFav = favoriteIds.contains(previewChannel?.id) || favoriteIds.contains(previewChannel?.name)
+                                val currentRecTransfer = previewChannel?.let { activeTransfers[it.name] }?.takeIf { it.isRecording }
+
+                                RecordButton(
+                                    recordingTransfer = currentRecTransfer,
+                                    onClick = {
+                                        previewChannel?.let { ch ->
+                                            if (currentRecTransfer != null) {
+                                                MediaTransferManager.stopRecording(ch.name)
+                                            } else {
+                                                MediaTransferManager.startRecording(context, playlistId, ch)
+                                            }
+                                        }
+                                    }
+                                )
 
                                 IconButton(
                                     onClick = { showEpgDialog = true },
@@ -1723,7 +2335,7 @@ fun ChannelListScreen(
                         if (isShowingCategories) {
                             DarkSearchField(categorySearchQuery, "Search Category") { categorySearchQuery = it }
                         } else {
-                            DarkSearchField(channelSearchQuery, "Search Channels") { channelSearchQuery = it }
+                            DarkSearchField(channelSearchQuery, if (selectedCategory == "RECORDINGS") "Search Recordings" else "Search Channels") { channelSearchQuery = it }
                         }
 
                         Spacer(modifier = Modifier.height(12.dp))
@@ -1740,6 +2352,7 @@ fun ChannelListScreen(
                                     val count = when(cat) {
                                         "ALL" -> channels.size
                                         "FAVORITES" -> favoriteIds.size
+                                        "RECORDINGS" -> recordings.size
                                         else -> channels.count { it.category == cat }
                                     }.toString()
 
@@ -1751,6 +2364,9 @@ fun ChannelListScreen(
                                     ) {
                                         if (cat == "FAVORITES") {
                                             Icon(Icons.Default.Star, contentDescription = null, tint = Color(0xFFFACC15), modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(12.dp))
+                                        } else if (cat == "RECORDINGS") {
+                                            Icon(Icons.Default.FiberManualRecord, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(16.dp))
                                             Spacer(modifier = Modifier.width(12.dp))
                                         }
 
@@ -1771,13 +2387,75 @@ fun ChannelListScreen(
                                     }
                                     Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.05f)))
                                 }
+                            } else if (selectedCategory == "RECORDINGS") {
+                                val filteredRecs = recordings.filter { it.title.contains(channelSearchQuery, ignoreCase = true) }
+                                if (filteredRecs.isEmpty()) {
+                                    item {
+                                        Text("No recordings yet. Tap the record button while watching Live TV.", color = Color.Gray, fontSize = 12.sp, modifier = Modifier.padding(16.dp))
+                                    }
+                                } else {
+                                    items(filteredRecs, key = { it.id }) { rec ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().clickable {
+                                                onPlayRecording(
+                                                    VodPlaybackRequest(
+                                                        title = rec.title,
+                                                        subtitle = "Recording • ${formatUniversalDateTime(rec.createdAtMs)}",
+                                                        uri = Uri.fromFile(File(rec.filePath)).toString(),
+                                                        mediaKey = "offline_${rec.id}",
+                                                        posterUrl = rec.posterUrl,
+                                                        returnScreen = "CHANNELS"
+                                                    )
+                                                )
+                                            }.padding(vertical = 12.dp, horizontal = 16.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (!rec.posterUrl.isNullOrBlank()) {
+                                                SubcomposeAsyncImage(
+                                                    model = rec.posterUrl,
+                                                    contentDescription = rec.title,
+                                                    modifier = Modifier.size(22.dp).clip(RoundedCornerShape(4.dp)),
+                                                    error = { Icon(Icons.Default.FiberManualRecord, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(16.dp)) }
+                                                )
+                                            } else {
+                                                Icon(Icons.Default.FiberManualRecord, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(16.dp))
+                                            }
+                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = rec.title,
+                                                    color = Color.White,
+                                                    fontSize = 14.sp,
+                                                    lineHeight = 16.sp,
+                                                    style = TextStyle(platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false)),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${formatUniversalDateTime(rec.createdAtMs)} • ${formatFileSize(rec.sizeBytes)}",
+                                                    color = Color.Gray,
+                                                    fontSize = 10.sp,
+                                                    lineHeight = 12.sp,
+                                                    style = TextStyle(platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false))
+                                                )
+                                            }
+                                            IconButton(onClick = { MediaTransferManager.deleteOfflineItem(context, rec.id) }, modifier = Modifier.size(28.dp)) {
+                                                Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFEF4444), modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.05f)))
+                                    }
+                                }
                             } else {
                                 items(filteredChannels) { channel ->
                                     val isPreviewed = previewChannel?.id == channel.id
                                     val isFavorite = favoriteIds.contains(channel.id) || favoriteIds.contains(channel.name)
 
                                     Row(
-                                        modifier = Modifier.fillMaxWidth().clickable { previewChannel = channel }
+                                        modifier = Modifier.fillMaxWidth().clickable { requestChannelChange(channel) }
                                             .background(if (isPreviewed) Color.White.copy(alpha = 0.1f) else Color.Transparent)
                                             .padding(vertical = 12.dp, horizontal = 16.dp),
                                         verticalAlignment = Alignment.CenterVertically
@@ -1860,6 +2538,98 @@ fun ChannelListScreen(
             }
         }
     }
+
+    pendingChannelSwitch?.let { target ->
+        StopRecordingConfirmDialog(
+            recordingTitle = activeRecording?.title ?: "current channel",
+            onCancel = { pendingChannelSwitch = null },
+            onStopAndSwitch = {
+                activeRecording?.let { MediaTransferManager.stopRecording(it.sourceKey) }
+                previewChannel = target
+                pendingChannelSwitch = null
+            }
+        )
+    }
+}
+
+@Composable
+fun RecordButton(
+    recordingTransfer: ActiveTransfer?,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (recordingTransfer != null) {
+            Text(
+                text = formatDuration(recordingTransfer.elapsedSec),
+                color = Color(0xFFFCA5A5),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .background(Color.White.copy(alpha = 0.15f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .background(Color(0xFFEF4444), RoundedCornerShape(2.dp))
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .background(Color.White, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .background(Color(0xFFEF4444), CircleShape)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun StopRecordingConfirmDialog(
+    recordingTitle: String,
+    actionText: String = "change channel",
+    onCancel: () -> Unit,
+    onStopAndSwitch: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = Color(0xFF1E2330),
+        title = { Text("Recording in Progress", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Text(
+                "Stop recording \"$recordingTitle\" and $actionText?",
+                color = Color.LightGray,
+                fontSize = 12.sp
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onStopAndSwitch) {
+                Text("Stop Recording", color = Color(0xFFEF4444), fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) {
+                Text("Cancel", color = Color.Gray)
+            }
+        }
+    )
 }
 
 @Composable
@@ -1962,12 +2732,28 @@ fun ToggleRow(title: String, checked: Boolean, onCheckedChange: (Boolean) -> Uni
 @Composable
 fun SettingsScreen(
     playlistId: String,
+    playlist: Playlist? = null,
+    accountInfo: PlaylistAccountInfo? = null,
+    isAccountInfoLoading: Boolean = false,
+    moviesCount: Int? = null,
+    seriesCount: Int? = null,
     channels: List<Channel>,
     onBack: () -> Unit,
     onChangePlaylist: () -> Unit
 ) {
     val context = LocalContext.current
     var showCreditsDialog by remember { mutableStateOf(false) }
+
+    var localAccountInfo by remember(playlistId, accountInfo) { mutableStateOf(accountInfo) }
+    var localInfoLoading by remember(playlistId, isAccountInfoLoading) { mutableStateOf(isAccountInfoLoading) }
+
+    LaunchedEffect(playlist?.id) {
+        if (playlist != null && playlist.type == "XTREAM" && localAccountInfo == null) {
+            localInfoLoading = true
+            localAccountInfo = fetchPlaylistAccountInfo(context, playlist)
+            localInfoLoading = false
+        }
+    }
 
     var catSort by remember { mutableStateOf(getPlaylistSetting(context, playlistId, "CAT_SORT", "DEFAULT")) }
     var chanSort by remember { mutableStateOf(getPlaylistSetting(context, playlistId, "CHAN_SORT", "DEFAULT")) }
@@ -2006,21 +2792,41 @@ fun SettingsScreen(
     }
 
     val rootBgColor = if (bgColorSetting == "BLACK") Color.Black else Color(0xFF070B14)
+    val scrollState = rememberScrollState()
+    var showStickyHeader by remember { mutableStateOf(true) }
+    var lastScrollValue by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(scrollState.value) {
+        val current = scrollState.value
+        if (current == 0) {
+            showStickyHeader = true
+        } else if (current < lastScrollValue - 4) {
+            showStickyHeader = true
+        } else if (current > lastScrollValue + 4) {
+            showStickyHeader = false
+        }
+        lastScrollValue = current
+    }
 
     BackHandler(onBack = onBack)
 
-    Column(
-        modifier = Modifier.fillMaxSize().background(rootBgColor).padding(20.dp).verticalScroll(rememberScrollState())
-    ) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack, modifier = Modifier.size(28.dp)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(16.dp))
-            }
-            Spacer(modifier = Modifier.width(4.dp))
-            Text("Settings", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-        }
+    Box(modifier = Modifier.fillMaxSize().background(rootBgColor)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(scrollState)
+                .padding(horizontal = 20.dp, vertical = 14.dp)
+        ) {
+            Spacer(modifier = Modifier.height(36.dp))
 
-        Spacer(modifier = Modifier.height(16.dp))
+            PlaylistInfoCard(
+                playlist = playlist,
+                accountInfo = localAccountInfo,
+                isLoading = localInfoLoading,
+                liveCount = channels.size,
+                moviesCount = moviesCount,
+                seriesCount = seriesCount
+            )
 
 
 
@@ -2096,6 +2902,29 @@ fun SettingsScreen(
             Icon(Icons.Default.Code, contentDescription = "Credits", tint = Color.Gray, modifier = Modifier.size(16.dp))
         }
         Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.1f)))
+    }
+
+        @Suppress("RemoveRedundantQualifierName")
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showStickyHeader,
+            enter = androidx.compose.animation.slideInVertically { -it } + fadeIn(),
+            exit = androidx.compose.animation.slideOutVertically { -it } + fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(rootBgColor.copy(alpha = 0.96f))
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(16.dp))
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Settings", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            }
+        }
     }
     // Credits & Open Source Dialog
     if (showCreditsDialog) {
@@ -2451,6 +3280,21 @@ fun VideoPlayerScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        val activeTransfers by MediaTransferManager.activeTransfers.collectAsState()
+                        val recTransfer = currentChannel?.let { activeTransfers[it.name] }?.takeIf { it.isRecording }
+
+                        RecordButton(
+                            recordingTransfer = recTransfer,
+                            onClick = {
+                                currentChannel?.let { ch ->
+                                    if (recTransfer != null) {
+                                        MediaTransferManager.stopRecording(ch.name)
+                                    } else {
+                                        MediaTransferManager.startRecording(context, playlistId, ch)
+                                    }
+                                }
+                            }
+                        )
 
                         IconButton(onClick = { showEpgDialog = true }) {
                             Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = "EPG", tint = Color.White)
@@ -3165,9 +4009,10 @@ fun DashboardSettingsScreen(onBack: () -> Unit) {
     }
 
     BackHandler(onBack = onBack)
+    val rootBgColor = if (bgColorSetting == "BLACK") Color.Black else Color(0xFF070B14)
 
     Column(
-        modifier = Modifier.fillMaxSize().background(Color(0xFF070B14)).padding(20.dp).verticalScroll(rememberScrollState())
+        modifier = Modifier.fillMaxSize().background(rootBgColor).verticalScroll(rememberScrollState()).padding(20.dp)
     ) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack, modifier = Modifier.size(28.dp)) {
